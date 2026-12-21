@@ -20,6 +20,7 @@ Usage:
 
 import sys
 import os
+import re
 import argparse
 import pandas as pd
 import numpy as np
@@ -27,10 +28,8 @@ from datetime import datetime, date
 from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import (
-    Font, PatternFill, Alignment, Border, Side, numbers
+    Font, PatternFill, Alignment, Border, Side
 )
-from openpyxl.utils import get_column_letter
-from openpyxl.utils.dataframe import dataframe_to_rows
 
 # Make sure src/ is importable
 sys.path.insert(0, str(Path(__file__).parent))
@@ -193,7 +192,7 @@ def build_frequency_sheet(ws, freq_df: pd.DataFrame, today_str: str):
     _header_row(ws, 4, headers)
 
     if freq_df.empty:
-        ws.cell(row=5, column=1, value="Run the scraper/loader to populate this sheet.")
+        ws.cell(row=5, column=1, value="Run the DFS feed loader to populate this sheet.")
         return
 
     display_cols = [c for c in headers if c in freq_df.columns]
@@ -1020,7 +1019,7 @@ def generate_report(matchups: list[dict] = None, date_str: str = None) -> Path:
 
     print("[3/4] Computing metrics...")
     pos_weak = position_weakness_l20(df) if not df.empty else pd.DataFrame()
-    freq_df  = frequency_return(df) if not df.empty else pd.DataFrame()
+    freq_df  = frequency_return(df, matchups=matchups) if not df.empty else pd.DataFrame()
 
     print(f"[4/4] Building Excel report for {date_str}...")
 
@@ -1051,28 +1050,47 @@ def generate_report(matchups: list[dict] = None, date_str: str = None) -> Path:
 # CLI entry point
 # ============================================================================
 
+_NUMBER = r"\d+(?:\.\d+)?"
+_GAME_RE = re.compile(r"([A-Z]+)\s*@\s*([A-Z]+)\b")
+_OU_RE = re.compile(rf"\bO/?U\s*:?\s*({_NUMBER})")
+_TIME_RE = re.compile(r"\b(?:\d{1,2}(?::\d{2})?\s*[AP]M|\d{1,2}:\d{2})\b(?:\s*[ECMP]S?T\b)?")
+_SPREAD_RE = re.compile(rf"(?:\b[A-Z]{{2,3}}\s*)?([+-]\s*{_NUMBER})|\b(?:PK|PICK)\b")
+# Unlabelled numbers: three digits can only be a total, fewer an unsigned spread.
+_BARE_OU_RE = re.compile(r"\b(\d{3}(?:\.\d+)?)\b")
+_BARE_SPREAD_RE = re.compile(r"(?:\b[A-Z]{2,3}\s*)?\b(\d{1,2}(?:\.\d+)?)\b")
+
+
 def parse_matchups(matchup_str: str) -> list[dict]:
     """
     Parse matchup string like "BOS@MIL 7:30PM -5.5 O/U:228,LAL@GSW 10PM +3 O/U:225"
     into list of dicts.
+
+    Time, spread and O/U are recognised by their format, not their position, so
+    any of them can be left out. The spread may name the favourite ("CHA-3.5").
     """
     matchups = []
-    for part in matchup_str.split(","):
-        part = part.strip()
-        if "@" not in part:
+    for part in matchup_str.upper().split(","):
+        game = _GAME_RE.search(part)
+        if not game:
             continue
-        tokens = part.split()
-        game = tokens[0]
-        away, home = game.split("@")
-        m = {
-            "away": away.upper().strip(),
-            "home": home.upper().strip(),
-            "time": tokens[1] if len(tokens) > 1 else "TBD",
-            "spread": tokens[2] if len(tokens) > 2 else "—",
-            "spread_pts": tokens[2].replace("+", "").replace("pk", "0") if len(tokens) > 2 else "5",
-            "ou": tokens[3].replace("O/U:", "").replace("O/U", "").strip() if len(tokens) > 3 else "225",
-        }
-        matchups.append(m)
+        details = part[game.end():]
+
+        ou = _OU_RE.search(details) or _BARE_OU_RE.search(details)
+        if ou:
+            details = details.replace(ou.group(0), " ")
+        time = _TIME_RE.search(details)
+        if time:
+            details = details.replace(time.group(0), " ")
+        spread = _SPREAD_RE.search(details) or _BARE_SPREAD_RE.search(details)
+
+        matchups.append({
+            "away": game.group(1),
+            "home": game.group(2),
+            "time": time.group(0) if time else "TBD",
+            "spread": spread.group(0) if spread else "—",
+            "spread_pts": re.sub(r"[+\s]", "", spread.group(1) or "0") if spread else "5",
+            "ou": ou.group(1) if ou else "225",
+        })
     return matchups
 
 

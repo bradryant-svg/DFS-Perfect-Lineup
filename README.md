@@ -43,6 +43,11 @@ pip install -r requirements.txt
 python src/generate_report.py
 ```
 
+### Run the PDF report
+```bash
+python src/generate_pdf.py
+```
+
 ### Run with your actual matchups
 ```bash
 python scripts/run_daily.py --matchups "MIA@CHA 7:00PM CHA-3.5 O/U:233.5,DET@WAS 7:00PM DET-15 O/U:232,CLE@MIL 8:00PM CLE-9.5 O/U:227.5"
@@ -54,6 +59,9 @@ AWAY@HOME TIME SPREAD O/U:NUMBER,...
 ```
 Example: `BOS@MIL 7:30PM -5.5 O/U:228,LAL@GSW 10PM +3 O/U:225`
 
+
+Time, spread and O/U are each optional and can come in any order. The spread can name the favourite, as in `CHA-3.5`.
+
 ---
 
 ## Files
@@ -64,12 +72,13 @@ DFS-Perfect-Lineup/
 │   ├── generate_report.py     # Main report generator (run this daily)
 │   ├── pdf_parser.py          # Extracts lineup data from perfect lineup PDFs
 │   ├── dfs_feed_loader.py     # Loads & processes the BigDataBall NBA DFS feed
-│   ├── analyzer.py            # Additional trend analysis helpers
-│   └── scraper.py             # Live web scrapers (DraftKings API, BBRef, etc.)
+│   ├── generate_pdf.py        # PDF version of the report
+│   └── analyzer.py            # Additional trend analysis helpers
 ├── scripts/
 │   └── run_daily.py           # Daily CLI runner
 ├── data/
-│   └── reports/               # Generated Excel reports (auto-created)
+│   └── reports/               # Generated reports (auto-created, not tracked in git)
+├── tests/                     # Run with: pip install pytest && python -m pytest
 ├── Sample.xlsx                # Reference report format
 ├── 03-17-2026-nba-season-dfs-feed.xlsx  # BigDataBall NBA DFS data
 ├── *.pdf                      # Perfect lineup PDF exports (LineStar)
@@ -84,7 +93,7 @@ DFS-Perfect-Lineup/
 Drop any new LineStar perfect lineup PDF exports into the repo root. The parser auto-detects all `*.pdf` files except "Starting Lineups" PDFs.
 
 ### Updated NBA DFS feed
-Replace `03-17-2026-nba-season-dfs-feed.xlsx` with the latest BigDataBall export. The loader auto-finds the most recent `*nba*dfs*feed*.xlsx` file.
+Replace `03-17-2026-nba-season-dfs-feed.xlsx` with the latest BigDataBall export. The loader auto-finds the `*nba*dfs*feed*.xlsx` file, in any letter case. If the workbook has no `NBA-2025-26-DFS` sheet, the first sheet is used.
 
 ---
 
@@ -92,6 +101,8 @@ Replace `03-17-2026-nba-season-dfs-feed.xlsx` with the latest BigDataBall export
 
 ### Defensive Vulnerability (Position Weakness L20)
 For each team, the system looks at the last 20 game-dates and computes the average DK fantasy points allowed to opposing players at each position (PG/SG/SF/PF/C). Higher = weaker defense = better matchup for offensive players.
+
+Players listed at more than one position are split evenly between them: a PF/C game counts as half a game in the PF average and half in the C average, so no player-game is counted twice.
 
 ### Frequency Return (6x/7x/8x)
 For each player's last 20 games with a DK salary:
@@ -104,6 +115,7 @@ Uses a greedy salary-cap optimizer:
 1. Sort all today's players by adjusted 6x hit rate
 2. Fill each DK Classic slot (PG/SG/SF/PF/C/G/F/UTIL) with the best eligible player
 3. Respect the $50,000 salary cap with budget reserve per remaining slot
+4. In the PDF, any two lineups share at most 4 of 8 players (`MAX_SHARED_PLAYERS` in `src/generate_pdf.py`), so lineups 2 and 3 keep the best plays without repeating lineup 1
 
 ### Stack Strategy
 Games are prioritized by:
