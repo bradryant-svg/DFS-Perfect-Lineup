@@ -340,7 +340,7 @@ def build_frequency_section(styles, df, matchups, top_n=30) -> list:
     ))
     elems.append(Spacer(1, 0.06 * inch))
 
-    freq = frequency_return(df)
+    freq = frequency_return(df, matchups=matchups)
     if freq.empty:
         elems.append(Paragraph("No frequency data available.", styles["Body"]))
         return elems
@@ -564,6 +564,65 @@ def build_game_analysis(styles, matchups, pw, freq) -> list:
 
 # ── Section 4 — Lineup Builds ─────────────────────────────────────────────
 
+SALARY_CAP = 50000
+DK_SLOTS = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"]
+SLOT_ELIGIBLE = {
+    "PG": ["PG"], "SG": ["SG"], "SF": ["SF"], "PF": ["PF"], "C": ["C"],
+    "G": ["PG", "SG"], "F": ["SF", "PF"],
+    "UTIL": ["PG", "SG", "SF", "PF", "C"],
+}
+# Most players any two lineups may share. Half the roster keeps the best plays
+# in every lineup while still making the lineups meaningfully different.
+MAX_SHARED_PLAYERS = 4
+
+
+def parse_salary(s) -> int:
+    return int(str(s).replace("$", "").replace(",", "") or 0)
+
+
+def build_lineups(pool, count: int = 3, max_shared: int = MAX_SHARED_PLAYERS) -> list:
+    """
+    Greedily build *count* lineups from *pool*, best 6x hit rate first.
+
+    From each earlier lineup, only its *max_shared* best plays may be reused, so
+    no two lineups share more than that. On slates too small to fill a slot
+    within that limit, the limit gives way rather than leaving the slot empty.
+    """
+    pool = pool.assign(_sal=pool["Salary"].apply(parse_salary))
+    pool = pool.sort_values("_6x_pct", ascending=False, kind="stable")
+
+    lineups = []
+    off_limits = set()   # earlier lineups' players beyond their best plays
+    for _ in range(count):
+        lineup = []
+        used = set()
+        remaining = SALARY_CAP
+        for slot in DK_SLOTS:
+            reserve = (len(DK_SLOTS) - len(lineup) - 1) * 3000
+            affordable = pool[~pool["Player"].isin(used)
+                              & (pool["_sal"] <= remaining - reserve)]
+            eligible = affordable[affordable["Pos"].apply(
+                lambda p: any(ep in str(p) for ep in SLOT_ELIGIBLE[slot]))]
+            fresh = eligible[~eligible["Player"].isin(off_limits)]
+
+            cands = next((c for c in (fresh, eligible, affordable) if not c.empty), None)
+            if cands is None:
+                lineup.append({"slot": slot, "player": "—", "team": "—", "salary": 0, "proj": 0})
+                continue
+            pick = cands.iloc[0]
+            lineup.append({
+                "slot": slot, "player": pick["Player"], "team": pick["Tm"],
+                "salary": pick["_sal"], "proj": pick["L20 Avg"],
+                "vs": pick.get("vs", ""),
+            })
+            used.add(pick["Player"])
+            remaining -= pick["_sal"]
+        lineups.append(lineup)
+        ranked = pool.loc[pool["Player"].isin(used), "Player"].tolist()
+        off_limits |= set(ranked[max_shared:])
+    return lineups
+
+
 def build_lineup_section(styles, df, matchups, pl_df) -> list:
     elems = []
     elems.append(section_header_table(
@@ -572,7 +631,7 @@ def build_lineup_section(styles, df, matchups, pl_df) -> list:
     ))
     elems.append(Spacer(1, 0.08 * inch))
 
-    freq = frequency_return(df)
+    freq = frequency_return(df, matchups=matchups)
     if freq.empty:
         elems.append(Paragraph("No frequency data — run the DFS feed loader.", styles["Body"]))
         return elems
@@ -584,51 +643,7 @@ def build_lineup_section(styles, df, matchups, pl_df) -> list:
 
     today_freq = freq[freq["Tm"].isin(today_teams)].copy() if today_teams else freq.copy()
 
-    SALARY_CAP = 50000
-    DK_SLOTS = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"]
-    SLOT_ELIGIBLE = {
-        "PG": ["PG"], "SG": ["SG"], "SF": ["SF"], "PF": ["PF"], "C": ["C"],
-        "G": ["PG", "SG"], "F": ["SF", "PF"],
-        "UTIL": ["PG", "SG", "SF", "PF", "C"],
-    }
-
-    def parse_salary(s):
-        return int(str(s).replace("$","").replace(",","") or 0)
-
-    def build_lineup(pool, prev_used=None):
-        used = set(prev_used or [])
-        lineup = []
-        remaining = SALARY_CAP
-        for slot in DK_SLOTS:
-            eligible_pos = SLOT_ELIGIBLE[slot]
-            cands = pool[
-                pool["Pos"].apply(lambda p: any(ep in str(p) for ep in eligible_pos))
-                & ~pool["Player"].isin(used)
-            ].copy()
-            cands["_sal"] = cands["Salary"].apply(parse_salary)
-            reserve = (8 - len(lineup) - 1) * 3000
-            cands = cands[cands["_sal"] <= remaining - reserve]
-            if cands.empty:
-                cands = pool[~pool["Player"].isin(used)].copy()
-                cands["_sal"] = cands["Salary"].apply(parse_salary)
-                cands = cands[cands["_sal"] <= remaining - reserve]
-            if cands.empty:
-                lineup.append({"slot": slot, "player": "—", "team": "—", "salary": 0, "proj": 0})
-                continue
-            pick = cands.sort_values("_6x_pct", ascending=False).iloc[0]
-            lineup.append({
-                "slot": slot, "player": pick["Player"], "team": pick["Tm"],
-                "salary": pick["_sal"], "proj": pick["L20 Avg"],
-                "vs": pick.get("vs", ""),
-            })
-            used.add(pick["Player"])
-            remaining -= pick["_sal"]
-        return lineup, used
-
-    all_used: set = set()
-    for lu_num in range(1, 4):
-        lineup, all_used = build_lineup(today_freq, all_used if lu_num > 1 else None)
-
+    for lu_num, lineup in enumerate(build_lineups(today_freq), start=1):
         total_sal = sum(s["salary"] for s in lineup)
         total_proj = sum(s["proj"] for s in lineup if isinstance(s["proj"], (int, float)))
 
@@ -811,7 +826,7 @@ def generate_pdf(matchups: list = None, date_str: str = None) -> Path:
 
     print("[3/4] Computing metrics...")
     pw = position_weakness_l20(df) if not df.empty else __import__("pandas").DataFrame()
-    freq = frequency_return(df) if not df.empty else __import__("pandas").DataFrame()
+    freq = frequency_return(df, matchups=matchups) if not df.empty else __import__("pandas").DataFrame()
 
     print("[4/4] Building PDF...")
     safe_date = datetime.now().strftime("%Y-%m-%d")

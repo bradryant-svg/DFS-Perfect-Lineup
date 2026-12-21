@@ -13,6 +13,7 @@ Column mapping (row 2 of the sheet):
 
 import pandas as pd
 import numpy as np
+from fnmatch import fnmatchcase
 from pathlib import Path
 from datetime import datetime, timedelta
 
@@ -56,15 +57,25 @@ RENAME_AFTER_LOAD = {
 }
 
 
+# Sheet holding the player rows; other seasons' exports name it differently.
+FEED_SHEET = "NBA-2025-26-DFS"
+
+
 def find_feed_file() -> Path:
-    """Find the most recent nba-season-dfs-feed xlsx in the repo root."""
-    candidates = sorted(BASE_DIR.glob("*nba*dfs*feed*.xlsx"), reverse=True)
-    if candidates:
-        return candidates[0]
-    candidates = sorted(BASE_DIR.glob("*.xlsx"), reverse=True)
-    for c in candidates:
-        if "Sample" not in c.name:
-            return c
+    """
+    Find the nba-season-dfs-feed xlsx in the repo root, ignoring filename case.
+    Falls back to any other workbook that isn't the sample report.
+    """
+    workbooks = sorted(
+        (p for p in BASE_DIR.iterdir() if p.suffix.lower() == ".xlsx"),
+        reverse=True,
+    )
+    for p in workbooks:
+        if fnmatchcase(p.name.lower(), "*nba*dfs*feed*.xlsx"):
+            return p
+    for p in workbooks:
+        if "sample" not in p.name.lower():
+            return p
     return None
 
 
@@ -82,14 +93,19 @@ def load_dfs_feed(filepath: str = None) -> pd.DataFrame:
 
     print(f"[dfs_feed] Loading {filepath} ...")
 
-    # Read with header=1 (0-indexed) so row 2 becomes column names
-    df = pd.read_excel(
-        filepath,
-        sheet_name="NBA-2025-26-DFS",
-        header=1,        # row index 1 = row 2 in spreadsheet
-        skiprows=[2],    # skip the note row (row 3)
-        engine="openpyxl",
-    )
+    with pd.ExcelFile(filepath, engine="openpyxl") as book:
+        sheet = FEED_SHEET
+        if sheet not in book.sheet_names:
+            sheet = book.sheet_names[0]
+            print(f"[dfs_feed] Sheet '{FEED_SHEET}' not found; using first sheet '{sheet}'.")
+
+        # Read with header=1 (0-indexed) so row 2 becomes column names
+        df = pd.read_excel(
+            book,
+            sheet_name=sheet,
+            header=1,        # row index 1 = row 2 in spreadsheet
+            skiprows=[2],    # skip the note row (row 3)
+        )
 
     # Drop completely empty rows
     df = df.dropna(how="all")
@@ -144,6 +160,11 @@ def position_weakness_l20(df: pd.DataFrame, n_games: int = 20) -> pd.DataFrame:
     For each team return avg DK FPTS allowed to each opposing position
     over the last *n_games* games they played.
 
+    Multi-position players are split evenly across their positions: a PF/C game
+    counts as half a game in the PF average and half in the C average. Every
+    player-game therefore carries the same total weight, and the averages lean
+    on players who only play that position.
+
     Returns: DataFrame [TEAM, PG, SG, SF, PF, C, TOTAL, Weakest, Rating]
     """
     if df.empty:
@@ -168,17 +189,19 @@ def position_weakness_l20(df: pd.DataFrame, n_games: int = 20) -> pd.DataFrame:
     rows = []
     for _, row in sub.iterrows():
         positions = [p.strip() for p in str(row["DK_POS"]).split("/")]
+        positions = [p for p in positions if p in ("PG", "SG", "SF", "PF", "C")]
         for pos in positions:
-            if pos in ("PG", "SG", "SF", "PF", "C"):
-                rows.append({"TEAM": row["OPP"], "POS": pos, "DK_FPTS": row["DK_FPTS"]})
+            weight = 1 / len(positions)
+            rows.append({"TEAM": row["OPP"], "POS": pos, "WEIGHT": weight,
+                         "WEIGHTED_FPTS": row["DK_FPTS"] * weight})
     flat = pd.DataFrame(rows)
 
     if flat.empty:
         return pd.DataFrame()
 
+    sums = flat.groupby(["TEAM", "POS"])[["WEIGHTED_FPTS", "WEIGHT"]].sum()
     pivot = (
-        flat.groupby(["TEAM", "POS"])["DK_FPTS"]
-        .mean()
+        (sums["WEIGHTED_FPTS"] / sums["WEIGHT"])
         .unstack(fill_value=0)
         .round(1)
     )
@@ -209,7 +232,19 @@ def position_weakness_l20(df: pd.DataFrame, n_games: int = 20) -> pd.DataFrame:
     return pivot
 
 
-def frequency_return(df: pd.DataFrame, n_games: int = 20) -> pd.DataFrame:
+def tonight_opponents(matchups: list) -> dict:
+    """Map each team on the slate to the team it plays tonight."""
+    opponents = {}
+    for m in matchups or []:
+        away = m.get("away", "").upper()
+        home = m.get("home", "").upper()
+        opponents[away] = home
+        opponents[home] = away
+    return opponents
+
+
+def frequency_return(df: pd.DataFrame, n_games: int = 20,
+                     matchups: list = None) -> pd.DataFrame:
     """
     For each player compute:
       - L20 avg DK FPTS
@@ -219,6 +254,9 @@ def frequency_return(df: pd.DataFrame, n_games: int = 20) -> pd.DataFrame:
       - Floor (10th percentile)
       - Ceiling (90th percentile)
     Using all games where they have a DK salary entry.
+
+    "vs" is tonight's opponent from *matchups*, or "—" if the player's team
+    isn't on the slate.
     """
     if df.empty:
         return pd.DataFrame()
@@ -230,6 +268,8 @@ def frequency_return(df: pd.DataFrame, n_games: int = 20) -> pd.DataFrame:
     sub = df[needed].dropna(subset=["DK_FPTS", "DK_SAL"]).copy()
     sub = sub[sub["DK_SAL"] > 0]
 
+    opponents = tonight_opponents(matchups)
+
     records = []
     for player, grp in sub.groupby("PLAYER"):
         grp = grp.sort_values("DATE").tail(n_games)
@@ -240,7 +280,6 @@ def frequency_return(df: pd.DataFrame, n_games: int = 20) -> pd.DataFrame:
         # Use last salary for targets
         last_sal = grp["DK_SAL"].iloc[-1]
         last_team = grp["TEAM"].iloc[-1]
-        last_opp = grp["OPP"].iloc[-1]
         last_pos = grp["DK_POS"].iloc[-1]
 
         tgt_6x = last_sal / 1000 * 6
@@ -255,7 +294,7 @@ def frequency_return(df: pd.DataFrame, n_games: int = 20) -> pd.DataFrame:
         records.append({
             "Player":    player,
             "Tm":        last_team,
-            "vs":        last_opp,
+            "vs":        opponents.get(last_team, "—"),
             "Pos":       last_pos,
             "Salary":    f"${int(last_sal):,}",
             "L20 Avg":   round(l20_avg, 1),
